@@ -7,10 +7,34 @@ from dataclasses import replace
 from .pdf_parser import PageData, TextBlock
 
 # Fraction of pages a text must appear in to be flagged as header/footer
-_REPEAT_THRESHOLD = 0.6
+# Lowered from 0.60 → 0.50: catches headers present in ~half the pages
+_REPEAT_THRESHOLD = 0.50
 
 # Score at or above which a page is considered irrelevant
-_IRRELEVANCE_THRESHOLD = 70
+# Lowered from 70 → 55: previously a pure TOC page scored exactly 70 (boundary)
+_IRRELEVANCE_THRESHOLD = 55
+
+# Headings that unambiguously introduce an irrelevant section
+_IRRELEVANT_HEADINGS = re.compile(
+    r"^\s*("
+    r"sumário|índice|índice analítico|índice geral|"
+    r"table of contents|contents|index|"
+    r"lista de figuras|lista de tabelas|lista de abreviaturas|lista de siglas|"
+    r"list of figures|list of tables|list of abbreviations|"
+    r"glossário|glossary|abreviaturas|siglas|"
+    r"referências|referencias|bibliography|references|works cited|further reading"
+    r")\s*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+# Patterns that identify a single TOC entry line
+_TOC_LINE_RE = re.compile(
+    r"(\.{3,}\s*\d+\s*$"           # texto ..... 42
+    r"|\t\d{1,4}\s*$"               # texto\t3
+    r"|^\s*\d{1,4}\s*$"             # linha contendo só um número (pág. solta)
+    r")",
+    re.MULTILINE,
+)
 
 
 def _normalize(text: str) -> str:
@@ -59,6 +83,19 @@ def detect_repeated_elements(
     return headers, footers
 
 
+def _count_toc_lines(lines: list[str]) -> int:
+    """Count lines that match any known TOC entry format."""
+    count = 0
+    for line in lines:
+        if re.search(r"\.{2,}\s*\d+\s*$", line):
+            count += 1  # texto ..... 42
+        elif re.search(r"\t\d{1,4}\s*$", line):
+            count += 1  # texto<tab>3
+        elif re.search(r"^.{3,70}\s{2,}\d{1,4}\s*$", line) and len(line) < 80:
+            count += 1  # Intro   3  (espaços duplos antes do número)
+    return count
+
+
 def _score_irrelevance(page: PageData) -> int:
     text = page.raw_text
     words = text.split()
@@ -67,26 +104,43 @@ def _score_irrelevance(page: PageData) -> int:
     if len(words) < 30:
         score += 30
 
-    # TOC pattern: lines ending in dots + number
-    toc_matches = re.findall(r"[.\s]{3,}\d+\s*$", text, re.MULTILINE)
-    if len(toc_matches) >= 4:
-        score += 40
-
     # Cover page: first 2 pages with very few words
     if page.page_num <= 2 and len(words) < 60:
         score += 20
 
-    # Bibliography / references section header
-    bib_pattern = r"^\s*(references|bibliography|works cited|further reading|referências|bibliografia)\s*$"
-    if re.search(bib_pattern, text, re.IGNORECASE | re.MULTILINE):
-        score += 35
+    # Unambiguous section heading (TOC, index, references, etc.)
+    if _IRRELEVANT_HEADINGS.search(text):
+        score += 30
 
-    # Standalone index heading on sparse page
-    if re.search(r"^\s*(index|índice|sumário|contents|table of contents)\s*$", text, re.IGNORECASE | re.MULTILINE):
-        if len(words) < 100:
-            score += 25
+    # TOC line detection — multi-format
+    lines = [l.strip() for l in text.splitlines() if l.strip()]
+    toc_count = _count_toc_lines(lines)
+
+    if toc_count >= 4:
+        score += 40
+    elif toc_count >= 2:
+        score += 20
+
+    # Ratio signal: >50% of lines look like TOC entries
+    if lines and toc_count / len(lines) > 0.50:
+        score += 20
+
+    # Short-lines signal: >70% of lines have < 10 words (typical of TOC/index)
+    if len(lines) > 5:
+        short = sum(1 for l in lines if len(l.split()) < 10)
+        if short / len(lines) > 0.70:
+            score += 15
 
     return min(score, 100)
+
+
+def _strip_toc_lines(text: str) -> str:
+    """Remove individual lines that look like TOC entries from otherwise valid pages."""
+    clean_lines = [
+        line for line in text.splitlines()
+        if not _TOC_LINE_RE.search(line)
+    ]
+    return "\n".join(clean_lines)
 
 
 def clean_text(text: str) -> str:
@@ -143,6 +197,9 @@ def preprocess(
 
         if clean_whitespace:
             raw_text = clean_text(raw_text)
+
+        # Strip residual TOC lines from pages that weren't entirely removed
+        raw_text = _strip_toc_lines(raw_text)
 
         result.append(
             replace(page, text_blocks=filtered_blocks, raw_text=raw_text)

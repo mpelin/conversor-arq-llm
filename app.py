@@ -46,6 +46,7 @@ _STATE_DEFAULTS: dict = {
     "batch_results": [],    # list[{filename, optimized_chunks, token_reports, preproc_stats, ai_stats}]
     "processing_done": False,
     "lmstudio_models": [],
+    "upload_key": 0,        # incrementado para forçar reset do file_uploader
 }
 
 for _k, _v in _STATE_DEFAULTS.items():
@@ -192,13 +193,27 @@ tab_upload, tab_process, tab_export = st.tabs(
 # TAB 1 — Upload & Configure
 # ════════════════════════════════════════════════════════════════════════════
 
+def _reset_session() -> None:
+    st.session_state["uploaded_files"] = []
+    st.session_state["batch_results"] = []
+    st.session_state["processing_done"] = False
+    st.session_state["upload_key"] += 1
+
+
 with tab_upload:
-    st.subheader("Arquivos")
+    col_title, col_clear = st.columns([5, 1])
+    col_title.subheader("Arquivos")
+    if st.session_state["uploaded_files"]:
+        if col_clear.button("🗑️ Limpar", use_container_width=True, help="Limpar seleção de arquivos"):
+            _reset_session()
+            st.rerun()
+
     uploaded = st.file_uploader(
         "Selecione até 20 arquivos",
         type=["pdf", "xlsx", "xls", "csv", "docx"],
         accept_multiple_files=True,
         help="PDF, Excel (.xlsx/.xls), CSV ou Word (.docx).",
+        key=f"uploader_{st.session_state['upload_key']}",
     )
 
     if uploaded:
@@ -454,6 +469,13 @@ with tab_export:
         st.info("Execute o processamento na aba anterior para habilitar a exportação.")
     else:
         batch_results: list[dict] = st.session_state["batch_results"]
+
+        if st.button("🔄 Novo lote de arquivos", use_container_width=True,
+                     help="Limpa os resultados e volta para a seleção de arquivos"):
+            _reset_session()
+            st.rerun()
+
+        st.divider()
 
         # ── Per-file stats table ───────────────────────────────────────────
         st.subheader("Resumo por Arquivo")
