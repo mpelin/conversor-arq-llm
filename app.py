@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import io
 import os
+import zipfile
 
 import pandas as pd
 import streamlit as st
@@ -8,8 +10,8 @@ from dotenv import load_dotenv
 
 from src.ai_optimizer import get_optimization_stats, optimize_all, wrap_without_ai
 from src.chunker import build_chunks
-from src.exporter import to_json, to_markdown, to_plain_text
 from src.excel_parser import is_excel_file, parse_excel
+from src.exporter import to_json, to_markdown, to_plain_text
 from src.pdf_parser import is_scanned_pdf, parse_pdf
 from src.preprocessor import get_stats, preprocess
 from src.token_counter import (
@@ -18,6 +20,7 @@ from src.token_counter import (
     TokenReport,
     build_reports,
 )
+from src.word_parser import is_word_file, parse_word
 from utils.helpers import (
     format_number,
     get_anthropic_client,
@@ -28,7 +31,7 @@ from utils.helpers import (
 
 load_dotenv()
 
-# ─── Page config ────────────────────────────────────────────────────────────
+# ─── Page config ─────────────────────────────────────────────────────────────
 
 st.set_page_config(
     page_title="Otimização de arquivos para redução de Tokens LLM",
@@ -36,24 +39,53 @@ st.set_page_config(
     layout="wide",
 )
 
-# ─── Session state initialisation ───────────────────────────────────────────
+# ─── Session state ────────────────────────────────────────────────────────────
 
-_STATE_DEFAULTS = {
-    "page_data": None,
-    "cleaned_pages": None,
-    "chunks": None,
-    "optimized_chunks": None,
-    "token_reports": None,
+_STATE_DEFAULTS: dict = {
+    "uploaded_files": [],   # list[{"filename": str, "page_data": list[PageData]}]
+    "batch_results": [],    # list[{filename, optimized_chunks, token_reports, preproc_stats, ai_stats}]
     "processing_done": False,
-    "filename": "",
-    "preproc_stats": None,
-    "ai_stats": None,
     "lmstudio_models": [],
 }
 
-for key, default in _STATE_DEFAULTS.items():
-    if key not in st.session_state:
-        st.session_state[key] = default
+for _k, _v in _STATE_DEFAULTS.items():
+    if _k not in st.session_state:
+        st.session_state[_k] = _v
+
+# ─── Helpers ─────────────────────────────────────────────────────────────────
+
+_FILE_TYPE_LABELS = {
+    "pdf": "PDF",
+    "xlsx": "Excel",
+    "xls": "Excel",
+    "csv": "CSV",
+    "docx": "Word",
+}
+
+
+def _file_type_label(filename: str) -> str:
+    ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
+    return _FILE_TYPE_LABELS.get(ext, ext.upper())
+
+
+def _parse_file(file_bytes: bytes, filename: str):
+    if is_excel_file(filename):
+        return parse_excel(file_bytes, filename)
+    if is_word_file(filename):
+        return parse_word(file_bytes)
+    return parse_pdf(file_bytes)
+
+
+def _build_zip(batch_results: list[dict]) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        for res in batch_results:
+            base = res["filename"].rsplit(".", 1)[0] if "." in res["filename"] else res["filename"]
+            md = to_markdown(res["optimized_chunks"], res["filename"], res["token_reports"])
+            zf.writestr(f"{base}_otimizado.md", md.encode("utf-8"))
+    buf.seek(0)
+    return buf.getvalue()
+
 
 # ─── Sidebar ─────────────────────────────────────────────────────────────────
 
@@ -78,7 +110,6 @@ with st.sidebar:
         help="Comprime semanticamente cada chunk. Pode reduzir 40-60% adicionais.",
     )
 
-    # Provider selection and model config
     ai_provider = "claude"
     compression_model = "claude-haiku-4-5"
     lmstudio_url = "http://localhost:1234/v1"
@@ -96,36 +127,32 @@ with st.sidebar:
                 "Modelo Claude",
                 options=["claude-haiku-4-5", "claude-sonnet-4-6"],
                 index=0,
-                help="Haiku é mais rápido e barato; Sonnet produz compressão de maior qualidade.",
+                help="Haiku é mais rápido e barato; Sonnet produz melhor qualidade.",
             )
-            api_configured = bool(os.environ.get("ANTHROPIC_API_KEY", "").strip())
-            if not api_configured:
+            if get_anthropic_client() is None:
                 st.warning(
                     "Variável `ANTHROPIC_API_KEY` não configurada. "
                     "A compressão será desativada.",
                     icon="⚠️",
                 )
                 use_ai = False
-
-        else:  # lmstudio
+        else:
             lmstudio_url = st.text_input(
                 "URL do servidor LM Studio",
                 value="http://localhost:1234/v1",
-                help="Endereço base da API local. Padrão do LM Studio: http://localhost:1234/v1",
+                help="Padrão do LM Studio: http://localhost:1234/v1",
             )
             col_btn, col_status = st.columns([1, 2])
             with col_btn:
-                load_models = st.button("🔄 Carregar modelos", use_container_width=True)
-            if load_models:
-                with st.spinner("Conectando..."):
-                    found = list_lmstudio_models(lmstudio_url)
-                    st.session_state["lmstudio_models"] = found
-                if found:
+                if st.button("🔄 Carregar modelos", use_container_width=True):
+                    with st.spinner("Conectando..."):
+                        found = list_lmstudio_models(lmstudio_url)
+                        st.session_state["lmstudio_models"] = found
                     with col_status:
-                        st.success(f"{len(found)} modelo(s)", icon="✅")
-                else:
-                    with col_status:
-                        st.error("Servidor inacessível", icon="🔴")
+                        if found:
+                            st.success(f"{len(found)} modelo(s)", icon="✅")
+                        else:
+                            st.error("Servidor inacessível", icon="🔴")
 
             available_models = st.session_state["lmstudio_models"]
             if available_models:
@@ -134,11 +161,10 @@ with st.sidebar:
                 compression_model = st.text_input(
                     "Modelo local (nome manual)",
                     value="",
-                    placeholder="ex: lmstudio-community/Meta-Llama-3-8B-Instruct",
-                    help="Clique em 'Carregar modelos' ou digite o nome do modelo carregado no LM Studio.",
+                    placeholder="ex: Meta-Llama-3-8B-Instruct",
                 )
                 if not compression_model.strip():
-                    st.info("Carregue os modelos ou insira o nome manualmente.", icon="ℹ️")
+                    st.info("Carregue os modelos ou insira o nome.", icon="ℹ️")
                     use_ai = False
 
         st.divider()
@@ -152,10 +178,10 @@ with st.sidebar:
 
 # ─── Main area ────────────────────────────────────────────────────────────────
 
-st.title("📄 Conversor Arquivos → Otimizador de Tokens para LLMs")
+st.title("📄 Conversor de Arquivos → Otimizador de Tokens para LLMs")
 st.caption(
-    "Reduza o custo de tokens ao usar documentos com LLMs: remove ruído estrutural e "
-    "comprime semanticamente o conteúdo. Suporta PDF, Excel (.xlsx/.xls) e CSV."
+    "Reduza o custo de tokens: remove ruído estrutural e comprime semanticamente o conteúdo. "
+    "Suporta PDF, Excel (.xlsx/.xls), CSV e Word (.docx) — até 20 arquivos por vez."
 )
 
 tab_upload, tab_process, tab_export = st.tabs(
@@ -167,81 +193,93 @@ tab_upload, tab_process, tab_export = st.tabs(
 # ════════════════════════════════════════════════════════════════════════════
 
 with tab_upload:
-    col_upload, col_preview = st.columns([1, 1], gap="large")
+    st.subheader("Arquivos")
+    uploaded = st.file_uploader(
+        "Selecione até 20 arquivos",
+        type=["pdf", "xlsx", "xls", "csv", "docx"],
+        accept_multiple_files=True,
+        help="PDF, Excel (.xlsx/.xls), CSV ou Word (.docx).",
+    )
 
-    with col_upload:
-        st.subheader("Arquivo")
-        uploaded = st.file_uploader(
-            "Selecione um arquivo",
-            type=["pdf", "xlsx", "xls", "csv"],
-            help="PDF, planilha Excel (.xlsx/.xls) ou arquivo CSV.",
-        )
+    if uploaded:
+        if len(uploaded) > 20:
+            st.error("Máximo de 20 arquivos por vez. Remova alguns e tente novamente.", icon="🚫")
+            st.session_state["uploaded_files"] = []
+        else:
+            parsed_files = []
+            errors = []
+            progress_bar = st.progress(0, text="Carregando arquivos...")
 
-        if uploaded is not None:
-            file_bytes = uploaded.read()
-            filename = uploaded.name
-            st.session_state["filename"] = filename
+            for i, f in enumerate(uploaded):
+                progress_bar.progress((i + 1) / len(uploaded), text=f"Lendo {f.name}...")
+                try:
+                    file_bytes = f.read()
+                    page_data = _parse_file(file_bytes, f.name)
+                    parsed_files.append({"filename": f.name, "page_data": page_data})
+                except Exception as exc:
+                    errors.append(f"{f.name}: {exc}")
 
-            if is_excel_file(filename):
-                with st.spinner("Lendo planilha..."):
-                    page_data = parse_excel(file_bytes, filename)
-                    st.session_state["page_data"] = page_data
-                valid = [p for p in page_data if not p.is_irrelevant]
-                empty = len(page_data) - len(valid)
-                msg = f"**{len(valid)} aba(s)** carregada(s)"
-                if empty:
-                    msg += f" ({empty} aba(s) vazias ignoradas)"
-                st.success(msg, icon="✅")
-            else:
-                with st.spinner("Lendo estrutura do PDF..."):
-                    page_data = parse_pdf(file_bytes)
-                    st.session_state["page_data"] = page_data
-                if is_scanned_pdf(page_data):
-                    st.error(
-                        "Este PDF parece ser escaneado (apenas imagens). "
-                        "OCR não é suportado — o texto pode estar vazio.",
-                        icon="🚫",
-                    )
-                else:
-                    st.success(
-                        f"PDF carregado: **{len(page_data)} páginas** detectadas.",
-                        icon="✅",
-                    )
+            progress_bar.empty()
+            st.session_state["uploaded_files"] = parsed_files
+            # Reset previous results when new files are uploaded
+            st.session_state["batch_results"] = []
+            st.session_state["processing_done"] = False
 
-    with col_preview:
-        if st.session_state["page_data"]:
-            first_page = next(
-                (p for p in st.session_state["page_data"] if not p.is_irrelevant),
-                None,
-            )
-            if first_page:
-                # Excel/CSV: preview table markdown; PDF: preview raw text
-                preview_text = (
-                    first_page.tables_md[0]
-                    if first_page.tables_md and not first_page.raw_text.strip()
-                    else first_page.raw_text
-                )
-                label = "Prévia (primeira aba)" if is_excel_file(st.session_state["filename"]) else "Prévia (página 1)"
-                st.subheader(label)
-                st.text_area(
-                    "Conteúdo extraído (primeiros 800 chars)",
-                    value=truncate_text(preview_text, 800),
-                    height=300,
-                    disabled=True,
-                )
-            else:
-                st.info("Nenhum conteúdo extraído.")
+            if errors:
+                for err in errors:
+                    st.error(err, icon="🚫")
+
+            # Summary table
+            if parsed_files:
+                rows = []
+                for entry in parsed_files:
+                    pd_list = entry["page_data"]
+                    valid = [p for p in pd_list if not p.is_irrelevant]
+                    rows.append({
+                        "Arquivo": entry["filename"],
+                        "Tipo": _file_type_label(entry["filename"]),
+                        "Páginas / Abas": len(valid),
+                        "Status": "⚠️ Escaneado" if (
+                            not is_excel_file(entry["filename"])
+                            and not is_word_file(entry["filename"])
+                            and is_scanned_pdf(pd_list)
+                        ) else "✅ OK",
+                    })
+                st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+                st.success(f"**{len(parsed_files)} arquivo(s)** carregado(s) com sucesso.", icon="✅")
+
+                # Preview of first file
+                first = parsed_files[0]
+                first_page = next((p for p in first["page_data"] if not p.is_irrelevant), None)
+                if first_page:
+                    with st.expander(f"Prévia: {first['filename']}", expanded=True):
+                        preview = (
+                            first_page.tables_md[0]
+                            if first_page.tables_md and not first_page.raw_text.strip()
+                            else first_page.raw_text
+                        )
+                        st.text_area(
+                            "Conteúdo extraído (primeiros 800 chars)",
+                            value=truncate_text(preview, 800),
+                            height=200,
+                            disabled=True,
+                        )
 
 # ════════════════════════════════════════════════════════════════════════════
 # TAB 2 — Process & Optimize
 # ════════════════════════════════════════════════════════════════════════════
 
 with tab_process:
-    if st.session_state["page_data"] is None:
-        st.info("Faça o upload de um arquivo na aba anterior para começar.")
+    uploaded_files: list[dict] = st.session_state["uploaded_files"]
+
+    if not uploaded_files:
+        st.info("Faça o upload de arquivos na aba anterior para começar.")
     else:
-        if st.button("🚀 Iniciar Processamento", type="primary", use_container_width=True):
-            # Resolve AI clients based on selected provider
+        n_files = len(uploaded_files)
+        btn_label = f"🚀 Processar {n_files} arquivo(s)"
+        if st.button(btn_label, type="primary", use_container_width=True):
+
+            # Resolve AI clients
             anthropic_client = None
             openai_client = None
             if use_ai:
@@ -253,157 +291,152 @@ with tab_process:
                     openai_client = get_lmstudio_client(lmstudio_url)
                     if openai_client is None:
                         st.error(
-                            f"Não foi possível conectar ao LM Studio em `{lmstudio_url}`. "
-                            "Verifique se o servidor está rodando.",
+                            f"Não foi possível conectar ao LM Studio em `{lmstudio_url}`.",
                             icon="🔴",
                         )
                         use_ai = False
 
-            progress = st.progress(0, text="Iniciando...")
-            status = st.empty()
-
-            # Step 1 — Preprocess
-            status.write("**Etapa 1/4** — Limpeza estrutural do PDF...")
-            progress.progress(10, text="Limpando estrutura...")
-            cleaned = preprocess(
-                st.session_state["page_data"],
-                remove_headers_footers=opt_headers,
-                remove_irrelevant=opt_irrelevant,
-                clean_whitespace=opt_whitespace,
-            )
-            st.session_state["cleaned_pages"] = cleaned
-            st.session_state["preproc_stats"] = get_stats(
-                st.session_state["page_data"], cleaned
-            )
-
-            # Step 2 — Chunk
-            status.write("**Etapa 2/4** — Dividindo em chunks...")
-            progress.progress(30, text="Criando chunks...")
-            chunks = build_chunks(
-                cleaned,
-                chunk_size_tokens=chunk_size,
-                overlap_sentences=overlap,
-                respect_headings=respect_headings,
-            )
-            st.session_state["chunks"] = chunks
-
-            # Step 3 — AI compression (optional)
+            client_for_count = get_anthropic_client()
             provider_label = "Claude" if ai_provider == "claude" else "LM Studio"
             active_client = anthropic_client if ai_provider == "claude" else None
 
-            if use_ai and chunks:
-                status.write(
-                    f"**Etapa 3/4** — Comprimindo {len(chunks)} chunks com {provider_label}..."
+            file_progress = st.progress(0, text="Iniciando...")
+            step_status = st.empty()
+            chunk_bar = st.empty()
+
+            batch_results: list[dict] = []
+
+            for file_idx, entry in enumerate(uploaded_files):
+                fname = entry["filename"]
+                page_data = entry["page_data"]
+                file_progress.progress(
+                    file_idx / n_files,
+                    text=f"Arquivo {file_idx + 1}/{n_files}: {fname}",
                 )
-                chunk_progress = st.progress(0, text="Comprimindo chunk 0...")
 
-                def _update_chunk_progress(current: int, total: int) -> None:
-                    pct = int(current / total * 40) + 30  # 30→70
-                    chunk_progress.progress(pct, text=f"Comprimindo chunk {current}/{total}...")
-                    progress.progress(pct, text=f"Comprimindo chunk {current}/{total}...")
-
-                optimized = optimize_all(
-                    active_client,
-                    chunks,
-                    compression_model,
-                    _update_chunk_progress,
-                    provider=ai_provider,
-                    openai_client=openai_client,
+                # Step 1 — Preprocess
+                step_status.write(f"**{fname}** — Etapa 1/4: Limpeza estrutural...")
+                cleaned = preprocess(
+                    page_data,
+                    remove_headers_footers=opt_headers,
+                    remove_irrelevant=opt_irrelevant,
+                    clean_whitespace=opt_whitespace,
                 )
-                chunk_progress.empty()
-            else:
-                status.write("**Etapa 3/4** — Empacotando chunks (sem compressão AI)...")
-                progress.progress(70, text="Empacotando chunks...")
-                optimized = wrap_without_ai(chunks)
+                preproc_stats = get_stats(page_data, cleaned)
 
-            st.session_state["optimized_chunks"] = optimized
-            st.session_state["ai_stats"] = get_optimization_stats(optimized)
+                # Step 2 — Chunk
+                step_status.write(f"**{fname}** — Etapa 2/4: Dividindo em chunks...")
+                chunks = build_chunks(
+                    cleaned,
+                    chunk_size_tokens=chunk_size,
+                    overlap_sentences=overlap,
+                    respect_headings=respect_headings,
+                )
 
-            # Step 4 — Token counting
-            status.write("**Etapa 4/4** — Contando tokens...")
-            progress.progress(85, text="Contando tokens...")
+                # Step 3 — AI compression
+                if use_ai and chunks:
+                    step_status.write(
+                        f"**{fname}** — Etapa 3/4: Comprimindo {len(chunks)} chunks com {provider_label}..."
+                    )
+                    _cb_bar = chunk_bar.progress(0, text="")
 
-            original_text = "\n\n".join(
-                p.raw_text for p in st.session_state["page_data"] if p.raw_text.strip()
+                    def _cb(current: int, total: int, _bar=_cb_bar, _fi=file_idx) -> None:
+                        inner = current / total
+                        _bar.progress(inner, text=f"Chunk {current}/{total}")
+
+                    optimized = optimize_all(
+                        active_client,
+                        chunks,
+                        compression_model,
+                        _cb,
+                        provider=ai_provider,
+                        openai_client=openai_client,
+                    )
+                    chunk_bar.empty()
+                else:
+                    step_status.write(f"**{fname}** — Etapa 3/4: Empacotando chunks...")
+                    optimized = wrap_without_ai(chunks)
+
+                ai_stats = get_optimization_stats(optimized)
+
+                # Step 4 — Token counting
+                step_status.write(f"**{fname}** — Etapa 4/4: Contando tokens...")
+                original_text = "\n\n".join(p.raw_text for p in page_data if p.raw_text.strip())
+                # Also include table content for token counting
+                for p in page_data:
+                    for tmd in p.tables_md:
+                        original_text += "\n\n" + tmd
+                optimized_text = "\n\n".join(c.final_text for c in optimized)
+
+                reports = build_reports(
+                    original_text,
+                    optimized_text,
+                    openai_target,
+                    claude_target,
+                    client_for_count,
+                )
+
+                batch_results.append({
+                    "filename": fname,
+                    "page_data": page_data,
+                    "optimized_chunks": optimized,
+                    "token_reports": reports,
+                    "preproc_stats": preproc_stats,
+                    "ai_stats": ai_stats,
+                })
+
+            file_progress.progress(1.0, text="Concluído!")
+            step_status.success(
+                f"✅ {n_files} arquivo(s) processado(s) com sucesso!", icon="✅"
             )
-            optimized_text = "\n\n".join(c.final_text for c in optimized)
 
-            client_for_count = get_anthropic_client()
-            reports = build_reports(
-                original_text,
-                optimized_text,
-                openai_target,
-                claude_target,
-                client_for_count,
-            )
-            st.session_state["token_reports"] = reports
+            st.session_state["batch_results"] = batch_results
             st.session_state["processing_done"] = True
 
-            progress.progress(100, text="Concluído!")
-            status.success("Processamento concluído!", icon="✅")
-
-        # ── Results ────────────────────────────────────────────────────────
-        if st.session_state["processing_done"]:
+        # ── Results ──────────────────────────────────────────────────────────
+        if st.session_state["processing_done"] and st.session_state["batch_results"]:
+            batch_results: list[dict] = st.session_state["batch_results"]
             st.divider()
 
-            # Summary metrics
-            reports: list[TokenReport] = st.session_state["token_reports"]
-            if reports:
-                cols = st.columns(len(reports) * 2)
-                for i, r in enumerate(reports):
-                    with cols[i * 2]:
-                        st.metric(
-                            f"Tokens originais ({r.model_name})",
-                            format_number(r.original_tokens),
-                        )
-                    with cols[i * 2 + 1]:
-                        delta = -(r.original_tokens - r.optimized_tokens)
-                        st.metric(
-                            f"Tokens otimizados ({r.model_name})",
-                            format_number(r.optimized_tokens),
-                            delta=format_number(delta),
-                            delta_color="inverse",
-                        )
+            # Aggregate token metrics (using first report model of each result)
+            all_reports: list[TokenReport] = [
+                r for res in batch_results for r in res["token_reports"]
+            ]
+            models_seen: list[str] = []
+            for r in all_reports:
+                if r.model_name not in models_seen:
+                    models_seen.append(r.model_name)
 
-            # Before / After preview
-            st.subheader("Comparação: Original vs. Otimizado")
-            optimized_chunks = st.session_state["optimized_chunks"]
-            if optimized_chunks:
-                sample = optimized_chunks[0]
+            agg_cols = st.columns(len(models_seen) * 2)
+            for i, model in enumerate(models_seen):
+                model_reports = [r for r in all_reports if r.model_name == model]
+                orig = sum(r.original_tokens for r in model_reports)
+                opt = sum(r.optimized_tokens for r in model_reports)
+                pct = round((1 - opt / max(1, orig)) * 100, 1)
+                with agg_cols[i * 2]:
+                    st.metric(f"Original ({model})", format_number(orig))
+                with agg_cols[i * 2 + 1]:
+                    st.metric(
+                        f"Otimizado ({model})",
+                        format_number(opt),
+                        delta=f"-{pct}%",
+                        delta_color="inverse",
+                    )
+
+            # Sample before/after from first file
+            first_res = batch_results[0]
+            if first_res["optimized_chunks"]:
+                st.subheader(f"Comparação: {first_res['filename']}")
+                sample = first_res["optimized_chunks"][0]
                 col_orig, col_opt = st.columns(2)
                 with col_orig:
-                    st.caption("Texto original (chunk 1)")
-                    st.text_area(
-                        "original",
-                        value=truncate_text(sample.original.text, 800),
-                        height=200,
-                        disabled=True,
-                        label_visibility="collapsed",
-                    )
+                    st.caption("Original (chunk 1)")
+                    st.text_area("orig", value=truncate_text(sample.original.text, 600),
+                                 height=180, disabled=True, label_visibility="collapsed")
                 with col_opt:
-                    st.caption("Texto otimizado (chunk 1)")
-                    st.text_area(
-                        "otimizado",
-                        value=truncate_text(sample.final_text, 800),
-                        height=200,
-                        disabled=True,
-                        label_visibility="collapsed",
-                    )
-
-            # Chunk table
-            with st.expander("Ver todos os chunks"):
-                rows = []
-                for c in optimized_chunks:
-                    rows.append(
-                        {
-                            "Chunk": c.original.index + 1,
-                            "Páginas": str(c.original.page_refs),
-                            "Tokens originais (~)": c.original.token_estimate,
-                            "Tokens otimizados (~)": len(c.final_text) // 4,
-                            "Comprimido": "✅" if c.compressed_text else "—",
-                        }
-                    )
-                st.dataframe(pd.DataFrame(rows), use_container_width=True)
+                    st.caption("Otimizado (chunk 1)")
+                    st.text_area("opt", value=truncate_text(sample.final_text, 600),
+                                 height=180, disabled=True, label_visibility="collapsed")
 
             if not use_ai:
                 st.info(
@@ -417,92 +450,101 @@ with tab_process:
 # ════════════════════════════════════════════════════════════════════════════
 
 with tab_export:
-    if not st.session_state["processing_done"]:
+    if not st.session_state["processing_done"] or not st.session_state["batch_results"]:
         st.info("Execute o processamento na aba anterior para habilitar a exportação.")
     else:
-        optimized_chunks = st.session_state["optimized_chunks"]
-        reports: list[TokenReport] = st.session_state["token_reports"]
-        filename = st.session_state["filename"]
-        preproc_stats: dict = st.session_state["preproc_stats"]
-        ai_stats: dict = st.session_state["ai_stats"]
+        batch_results: list[dict] = st.session_state["batch_results"]
 
-        # ── Token comparison chart ─────────────────────────────────────────
-        st.subheader("Comparação de Tokens por Modelo")
-        if reports:
-            chart_data = pd.DataFrame(
-                {
-                    "Modelo": [r.model_name for r in reports] * 2,
-                    "Tipo": ["Original"] * len(reports) + ["Otimizado"] * len(reports),
-                    "Tokens": [r.original_tokens for r in reports]
-                    + [r.optimized_tokens for r in reports],
-                }
-            )
+        # ── Per-file stats table ───────────────────────────────────────────
+        st.subheader("Resumo por Arquivo")
+        stat_rows = []
+        for res in batch_results:
+            ps = res["preproc_stats"]
+            ai = res["ai_stats"]
+            first_report = res["token_reports"][0] if res["token_reports"] else None
+            stat_rows.append({
+                "Arquivo": res["filename"],
+                "Tipo": _file_type_label(res["filename"]),
+                "Páginas/Abas": ps["total_pages"],
+                "Removidas": ps["removed_pages"],
+                "Tabelas": ps["tables_found"],
+                "Chunks": ai["total_chunks"],
+                "Tokens orig.": format_number(first_report.original_tokens) if first_report else "—",
+                "Tokens otim.": format_number(first_report.optimized_tokens) if first_report else "—",
+                "Redução": f"{first_report.reduction_pct}%" if first_report else "—",
+            })
+        st.dataframe(pd.DataFrame(stat_rows), use_container_width=True, hide_index=True)
+
+        # ── Aggregate token chart ──────────────────────────────────────────
+        all_reports = [r for res in batch_results for r in res["token_reports"]]
+        if all_reports:
+            st.subheader("Comparação de Tokens (agregado)")
+            models_seen: list[str] = []
+            for r in all_reports:
+                if r.model_name not in models_seen:
+                    models_seen.append(r.model_name)
+
+            chart_data = pd.DataFrame({
+                "Modelo": models_seen * 2,
+                "Tipo": ["Original"] * len(models_seen) + ["Otimizado"] * len(models_seen),
+                "Tokens": [
+                    sum(r.original_tokens for r in all_reports if r.model_name == m)
+                    for m in models_seen
+                ] + [
+                    sum(r.optimized_tokens for r in all_reports if r.model_name == m)
+                    for m in models_seen
+                ],
+            })
             pivot = chart_data.pivot(index="Modelo", columns="Tipo", values="Tokens")
             st.bar_chart(pivot)
 
-        # ── Cost table ─────────────────────────────────────────────────────
-        if reports:
-            st.subheader("Estimativa de Custo (USD)")
-            cost_rows = [
-                {
-                    "Modelo": r.model_name,
-                    "Tokens originais": format_number(r.original_tokens),
-                    "Tokens otimizados": format_number(r.optimized_tokens),
-                    "Redução": f"{r.reduction_pct}%",
-                    "Custo original (USD)": f"${r.cost_original:.4f}",
-                    "Custo otimizado (USD)": f"${r.cost_optimized:.4f}",
-                    "Economia (USD)": f"${r.cost_original - r.cost_optimized:.4f}",
-                }
-                for r in reports
-            ]
-            st.dataframe(pd.DataFrame(cost_rows), use_container_width=True)
-            st.caption("Preços aproximados baseados em tarifa de entrada (input). Consulte a documentação oficial de cada provedor.")
+            # Cost table
+            st.subheader("Estimativa de Custo Agregada (USD)")
+            cost_rows = []
+            for model in models_seen:
+                model_reports = [r for r in all_reports if r.model_name == model]
+                cost_rows.append({
+                    "Modelo": model,
+                    "Tokens originais": format_number(sum(r.original_tokens for r in model_reports)),
+                    "Tokens otimizados": format_number(sum(r.optimized_tokens for r in model_reports)),
+                    "Custo original (USD)": f"${sum(r.cost_original for r in model_reports):.4f}",
+                    "Custo otimizado (USD)": f"${sum(r.cost_optimized for r in model_reports):.4f}",
+                    "Economia (USD)": f"${sum(r.cost_original - r.cost_optimized for r in model_reports):.4f}",
+                })
+            st.dataframe(pd.DataFrame(cost_rows), use_container_width=True, hide_index=True)
+            st.caption("Preços aproximados (input). Consulte a documentação oficial de cada provedor.")
 
-        # ── Processing summary ─────────────────────────────────────────────
-        st.subheader("Resumo do Processamento")
-        c1, c2, c3, c4 = st.columns(4)
-        c1.metric("Páginas totais", preproc_stats["total_pages"])
-        c2.metric("Páginas removidas", preproc_stats["removed_pages"])
-        c3.metric("Tabelas encontradas", preproc_stats["tables_found"])
-        c4.metric("Chunks processados", ai_stats["total_chunks"])
-
-        if use_ai:
-            c5, c6 = st.columns(2)
-            c5.metric("Chunks comprimidos", ai_stats["compressed_chunks"])
-            c6.metric("Redução de chars (AI)", f"{ai_stats['char_reduction_pct']}%")
-
-        # ── Downloads ──────────────────────────────────────────────────────
+        # ── Downloads ─────────────────────────────────────────────────────
         st.subheader("Exportar")
-        base_name = filename.rsplit(".", 1)[0] if "." in filename else filename
 
-        col_md, col_txt, col_json = st.columns(3)
+        # ZIP download (all files at once)
+        zip_bytes = _build_zip(batch_results)
+        st.download_button(
+            f"⬇️ Baixar tudo como ZIP ({len(batch_results)} arquivo(s))",
+            data=zip_bytes,
+            file_name="otimizados.zip",
+            mime="application/zip",
+            use_container_width=True,
+            type="primary",
+        )
 
-        with col_md:
-            md_content = to_markdown(optimized_chunks, filename, reports)
-            st.download_button(
-                "⬇️ Markdown (.md)",
-                data=md_content.encode("utf-8"),
-                file_name=f"{base_name}_otimizado.md",
-                mime="text/markdown",
-                use_container_width=True,
-            )
+        st.divider()
+        st.write("**Downloads individuais:**")
 
-        with col_txt:
-            txt_content = to_plain_text(optimized_chunks, filename, reports)
-            st.download_button(
-                "⬇️ Texto plano (.txt)",
-                data=txt_content.encode("utf-8"),
-                file_name=f"{base_name}_otimizado.txt",
-                mime="text/plain",
-                use_container_width=True,
-            )
-
-        with col_json:
-            json_content = to_json(optimized_chunks, filename, reports)
-            st.download_button(
-                "⬇️ JSON estruturado (.json)",
-                data=json_content.encode("utf-8"),
-                file_name=f"{base_name}_otimizado.json",
-                mime="application/json",
-                use_container_width=True,
-            )
+        # Individual file downloads in a grid
+        cols_per_row = 3
+        for row_start in range(0, len(batch_results), cols_per_row):
+            row_items = batch_results[row_start: row_start + cols_per_row]
+            cols = st.columns(cols_per_row)
+            for col, res in zip(cols, row_items):
+                base = res["filename"].rsplit(".", 1)[0] if "." in res["filename"] else res["filename"]
+                md = to_markdown(res["optimized_chunks"], res["filename"], res["token_reports"])
+                with col:
+                    st.download_button(
+                        f"⬇️ {res['filename']}",
+                        data=md.encode("utf-8"),
+                        file_name=f"{base}_otimizado.md",
+                        mime="text/markdown",
+                        use_container_width=True,
+                        key=f"dl_{res['filename']}",
+                    )
