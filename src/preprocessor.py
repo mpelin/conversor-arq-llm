@@ -6,13 +6,21 @@ from dataclasses import replace
 
 from .pdf_parser import PageData, TextBlock
 
+
+def _fix_encoding(text: str) -> str:
+    """Fix UTF-8 text extracted as latin-1 (common PDF artifact: 'SumÃ¡rio' → 'Sumário')."""
+    try:
+        return text.encode("latin-1").decode("utf-8")
+    except (UnicodeEncodeError, UnicodeDecodeError):
+        return text
+
 # Fraction of pages a text must appear in to be flagged as header/footer
 # Lowered from 0.60 → 0.50: catches headers present in ~half the pages
 _REPEAT_THRESHOLD = 0.50
 
 # Score at or above which a page is considered irrelevant
-# Lowered from 70 → 55: previously a pure TOC page scored exactly 70 (boundary)
-_IRRELEVANCE_THRESHOLD = 55
+# Lowered to 40: any page with 3+ TOC-format lines (score 40) is immediately removed
+_IRRELEVANCE_THRESHOLD = 40
 
 # Headings that unambiguously introduce an irrelevant section
 _IRRELEVANT_HEADINGS = re.compile(
@@ -108,21 +116,23 @@ def _score_irrelevance(page: PageData) -> int:
     if page.page_num <= 2 and len(words) < 60:
         score += 20
 
-    # Unambiguous section heading (TOC, index, references, etc.)
-    if _IRRELEVANT_HEADINGS.search(text):
+    # Unambiguous section heading — check both original and encoding-fixed text
+    # (PDFs often extract UTF-8 as latin-1: 'SumÃ¡rio' instead of 'Sumário')
+    text_fixed = _fix_encoding(text)
+    if _IRRELEVANT_HEADINGS.search(text) or _IRRELEVANT_HEADINGS.search(text_fixed):
         score += 30
 
     # TOC line detection — multi-format
     lines = [l.strip() for l in text.splitlines() if l.strip()]
     toc_count = _count_toc_lines(lines)
 
-    if toc_count >= 4:
+    if toc_count >= 3:      # lowered from 4: catches sparse last TOC pages
         score += 40
-    elif toc_count >= 2:
+    elif toc_count >= 1:    # lowered from 2
         score += 20
 
-    # Ratio signal: >50% of lines look like TOC entries
-    if lines and toc_count / len(lines) > 0.50:
+    # Ratio signal: ≥40% of lines look like TOC entries
+    if lines and toc_count / len(lines) >= 0.40:
         score += 20
 
     # Short-lines signal: >70% of lines have < 10 words (typical of TOC/index)
